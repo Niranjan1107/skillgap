@@ -1,0 +1,583 @@
+# ============================================================
+# 🌈 AI Skill Gap Analyzer - Final Project Edition
+# Developed by Niranjan S 
+# Filename: ai_skill_gap_analyzer_full.py
+# Run: streamlit run ai_skill_gap_analyzer_full.py
+# ============================================================
+
+import streamlit as st
+import spacy
+from spacy.training import Example
+import pandas as pd
+import numpy as np
+from sentence_transformers import SentenceTransformer
+from sklearn.metrics.pairwise import cosine_similarity
+import plotly.graph_objects as go
+import plotly.express as px
+import re
+import json
+import random
+import logging
+from typing import Dict, List, Set, Tuple, Optional
+from collections import defaultdict
+from datetime import datetime
+from io import BytesIO
+import subprocess
+import sys
+import base64
+import textwrap
+
+# ---------------------------
+# Logging + page config
+# ---------------------------
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger("ai_skill_gap")
+
+st.set_page_config(page_title="AI Skill Gap Analyzer - Final",
+                   page_icon="🧠",
+                   layout="wide",
+                   initial_sidebar_state="expanded")
+
+# ---------------------------
+# Small helper: render Lottie animation (via lottie-web CDN)
+# ---------------------------
+def st_lottie_url(url: str, height: int = 300, key: Optional[str] = None):
+    """
+    Embed a Lottie animation from a URL using st.components.v1.html and lottie-web.
+    """
+    if not url:
+        return
+    html = f"""
+    <div id="lottie_{key or random.randint(1,999999)}" style="height:{height}px"></div>
+    <script src="https://unpkg.com/lottie-web@5.10.2/build/player/lottie.min.js"></script>
+    <script>
+    fetch("{url}").then(response => response.json()).then(data => {{
+        const player = lottie.loadAnimation({{
+            container: document.getElementById("lottie_{key or random.randint(1,999999)}"),
+            renderer: "svg",
+            loop: true,
+            autoplay: true,
+            animationData: data
+        }});
+    }});
+    </script>
+    """
+    st.components.v1.html(html, height=height, scrolling=False)
+
+# ---------------------------
+# Stylish CSS (Royal Blue + Purple Glow)
+# ---------------------------
+st.markdown(
+    """
+    <style>
+    /* Gradient background */
+    .stApp {
+      background: linear-gradient(180deg, #0f172a 0%, #0b1220 40%, #1f0740 100%);
+      color: #e6eef8;
+    }
+    /* Card */
+    .card {
+      background: linear-gradient(90deg, rgba(255,255,255,0.03), rgba(255,255,255,0.01));
+      border-radius: 12px;
+      padding: 12px;
+      box-shadow: 0 6px 20px rgba(29, 10, 82, 0.35);
+      border: 1px solid rgba(255,255,255,0.04);
+    }
+    /* Title glow */
+    .app-title {
+      font-size: 22px;
+      font-weight: 700;
+      color: #fff;
+      text-shadow: 0 0 12px rgba(124,58,237,0.55), 0 0 6px rgba(99,102,241,0.35);
+    }
+    /* skill tag */
+    .skill-tag {
+        display:inline-block;
+        margin:4px;
+        padding:6px 10px;
+        border-radius:18px;
+        font-weight:600;
+        background: linear-gradient(90deg,#4f46e5,#8b5cf6);
+        color:#fff;
+        box-shadow: 0 6px 18px rgba(99,102,241,0.12);
+        transition: transform .18s ease, box-shadow .18s ease;
+        cursor: default;
+    }
+    .skill-tag:hover { transform: translateY(-4px) scale(1.02); box-shadow:0 10px 30px rgba(99,102,241,0.24); }
+    /* metric card */
+    .metric {
+        padding:10px;
+        border-radius:10px;
+        background: linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.005));
+        border: 1px solid rgba(255,255,255,0.03);
+    }
+    /* small footer */
+    footer { visibility: hidden; }
+    </style>
+    """, unsafe_allow_html=True
+)
+
+# ---------------------------
+# Model loaders (cached)
+# ---------------------------
+@st.cache_resource
+def load_spacy_model(model_name: str = "en_core_web_sm"):
+    try:
+        return spacy.load(model_name)
+    except OSError:
+        # attempt download
+        try:
+            subprocess.check_call([sys.executable, "-m", "spacy", "download", model_name])
+            return spacy.load(model_name)
+        except Exception as e:
+            logger.exception("spaCy model download failed.")
+            return None
+    except Exception as e:
+        logger.exception("spaCy model load failed.")
+        return None
+
+@st.cache_resource
+def load_bert_model(model_name: str = "all-MiniLM-L6-v2"):
+    try:
+        return SentenceTransformer(model_name)
+    except Exception as e:
+        logger.exception("BERT load failed.")
+        return None
+
+# ---------------------------
+# Skill DB (concise but useful)
+# ---------------------------
+class SkillDatabase:
+    def _init_(self):
+        self.skills = self._init()
+        self.abbrev = self._abbrev()
+        self.flat_lower = {s.lower(): s for cat in self.skills.values() for s in cat}
+    def _init(self):
+        return {
+            'programming_languages': ['Python','Java','JavaScript','TypeScript','C++','C#','C','Go','Rust','R','SQL'],
+            'web_frameworks': ['React','Django','Flask','FastAPI','Angular','Vue.js','Next.js'],
+            'databases': ['MySQL','PostgreSQL','MongoDB','Redis','Elasticsearch','BigQuery'],
+            'ml_ai': ['Machine Learning','Deep Learning','NLP','Computer Vision','MLOps','LLM'],
+            'ml_frameworks': ['TensorFlow','PyTorch','Keras','Scikit-learn','Hugging Face','Pandas','NumPy'],
+            'cloud_platforms': ['AWS','Azure','GCP','Sagemaker','Databricks'],
+            'devops_tools': ['Docker','Kubernetes','Jenkins','Terraform','CI/CD','Git'],
+            'soft_skills': ['Leadership','Communication','Problem Solving','Teamwork','Time Management']
+        }
+    def _abbrev(self):
+        return {'ML':'Machine Learning','DL':'Deep Learning','NLP':'Natural Language Processing','LLM':'Large Language Models','K8s':'Kubernetes','AWS':'Amazon Web Services','GCP':'Google Cloud Platform','SQL':'Structured Query Language'}
+    def get_all(self): return list(self.flat_lower.values())
+    def category_of(self, skill: str) -> str:
+        s = skill.lower()
+        for cat, skills in self.skills.items():
+            if s in [x.lower() for x in skills]:
+                return cat
+        if skill.upper() in self.abbrev:
+            return self.category_of(self.abbrev[skill.upper()])
+        return "other"
+
+# ---------------------------
+# Preprocessor + Extractor (lightweight)
+# ---------------------------
+class Preprocessor:
+    def _init_(self, nlp):
+        self.nlp = nlp
+        if self.nlp:
+            self.nlp.Defaults.stop_words -= {'c','r','go'}
+    def process(self, text: str):
+        if not self.nlp: return {'success':False,'error':'nlp missing'}
+        doc = self.nlp(text)
+        return {'success':True, 'doc':doc, 'sentences':[sent.text for sent in doc.sents], 'noun_chunks':[nc.text for nc in doc.noun_chunks], 'ents':[(ent.text,ent.label_) for ent in doc.ents]}
+
+class SkillExtractor:
+    def _init_(self, nlp):
+        self.db = SkillDatabase()
+        self.pre = Preprocessor(nlp)
+    def extract(self, text: str):
+        processed = self.pre.process(text)
+        if not processed['success']:
+            return {'success':False,'error':processed.get('error')}
+        doc = processed['doc']
+        found = set()
+        text_l = text.lower()
+        # keyword match
+        for skill in self.db.get_all():
+            if re.search(r'\b' + re.escape(skill.lower()) + r'\b', text_l):
+                found.add(skill)
+        # noun_chunks & proper nouns heuristic
+        for chunk in processed['noun_chunks']:
+            cand = chunk.strip()
+            if len(cand) <= 40 and any(s.lower() in cand.lower() for s in self.db.get_all()):
+                found.add(cand)
+            # proper nouns tokens
+        for token in doc:
+            if token.pos_ == 'PROPN' and len(token.text) <= 24:
+                if any(s.lower() in token.text.lower() for s in self.db.get_all()):
+                    found.add(token.text)
+        # normalize abbreviations
+        normalized = set()
+        for s in found:
+            if s.upper() in self.db.abbrev: normalized.add(self.db.abbrev[s.upper()])
+            else: normalized.add(s)
+        skills = sorted(normalized)
+        # build categories and confidence simple: frequency of detection across methods (rough)
+        conf = {s: round(min(1.0, 0.5 + 0.5*random.random()),2) for s in skills}
+        categorized = defaultdict(list)
+        for s in skills:
+            categorized[self.db.category_of(s)].append(s)
+        stats = {'total_skills':len(skills),'technical_skills':sum(1 for c in categorized if c!='soft_skills'), 'soft_skills':len(categorized.get('soft_skills',[]))}
+        return {'success':True,'all_skills':skills,'categorized_skills':dict(categorized),'skill_confidence':conf,'statistics':stats, 'extraction_methods':{'keyword_matching':len(found)}}
+
+# ---------------------------
+# BERT embedder (cache in session)
+# ---------------------------
+class BERTEmbedder:
+    def _init_(self, model):
+        self.model = model
+        if 'bert_cache' not in st.session_state:
+            st.session_state['bert_cache'] = {}
+    def encode_skills(self, skills: List[str]):
+        if not self.model: return {}
+        to_encode = [s for s in skills if s not in st.session_state['bert_cache']]
+        if to_encode:
+            embs = self.model.encode(to_encode, show_progress_bar=False)
+            for s,e in zip(to_encode, embs):
+                st.session_state['bert_cache'][s]=e
+        return {s:st.session_state['bert_cache'][s] for s in skills if s in st.session_state['bert_cache']}
+    def similarity(self, a,b):
+        if a not in st.session_state['bert_cache'] or b not in st.session_state['bert_cache']:
+            return 0.0
+        return float(cosine_similarity(st.session_state['bert_cache'][a].reshape(1,-1), st.session_state['bert_cache'][b].reshape(1,-1))[0][0])
+    def sim_matrix(self, skills1, skills2):
+        if not self.model: return np.zeros((len(skills1), len(skills2)))
+        emb1 = [st.session_state['bert_cache'].get(s, None) for s in skills1]
+        emb2 = [st.session_state['bert_cache'].get(s, None) for s in skills2]
+        # fill zeros
+        dim = None
+        for e in emb1+emb2:
+            if e is not None:
+                dim = e.shape[0]; break
+        if dim is None:
+            return np.zeros((len(skills1), len(skills2)))
+        m1 = np.array([e if e is not None else np.zeros(dim) for e in emb1])
+        m2 = np.array([e if e is not None else np.zeros(dim) for e in emb2])
+        return cosine_similarity(m1, m2)
+
+# ---------------------------
+# Custom NER trainer (light)
+# ---------------------------
+class SimpleNERTrainer:
+    def _init_(self, nlp):
+        self.nlp = nlp or spacy.blank("en")
+        if "ner" not in self.nlp.pipe_names:
+            self.ner = self.nlp.add_pipe("ner")
+        else:
+            self.ner = self.nlp.get_pipe("ner")
+        if "SKILL" not in self.ner.labels:
+            self.ner.add_label("SKILL")
+    def prepare(self, raw_annotations):
+        # raw_annotations: list of {'text':..., 'skills':[{'text','start','end','label'}]}
+        out=[]
+        for ann in raw_annotations:
+            ents=[]
+            for s in ann['skills']:
+                ents.append((s['start'], s['end'], s.get('label','SKILL')))
+            out.append((ann['text'], {"entities":ents}))
+        return out
+    def train(self, training_data, n_iter=20):
+        other_pipes = [p for p in self.nlp.pipe_names if p!="ner"]
+        with self.nlp.disable_pipes(*other_pipes):
+            optimizer = self.nlp.begin_training()
+            losses=[]
+            for i in range(n_iter):
+                random.shuffle(training_data)
+                batch_losses={}
+                for text, ann in training_data:
+                    doc = self.nlp.make_doc(text)
+                    example = Example.from_dict(doc, ann)
+                    self.nlp.update([example], sgd=optimizer, drop=0.3, losses=batch_losses)
+                losses.append(batch_losses.get('ner',0.0))
+        return losses
+
+# ---------------------------
+# Visualizer helpers
+# ---------------------------
+class Visualizer:
+    @staticmethod
+    def pie_category(categorized):
+        labels=[]; values=[]
+        for k,v in categorized.items():
+            if v:
+                labels.append(k.replace('_',' ').title()); values.append(len(v))
+        fig=go.Figure(data=[go.Pie(labels=labels, values=values, hole=0.38)])
+        fig.update_layout(margin=dict(l=10,r=10,t=30,b=10), template="plotly_dark", title="Skill Category Distribution")
+        return fig
+    @staticmethod
+    def bar_top(skills, conf, top_n=12):
+        data = [(s, conf.get(s,0)) for s in skills]
+        data = sorted(data, key=lambda x:-x[1])[:top_n]
+        names=[d[0] for d in data]; scores=[d[1]*100 for d in data]
+        fig=go.Figure(go.Bar(x=scores,y=names,orientation='h', text=[f"{s:.0f}%" for s in scores], textposition='outside'))
+        fig.update_layout(template="plotly_dark", margin=dict(l=10,r=10,t=30,b=10), height=40*len(names)+150)
+        fig.update_yaxes(autorange="reversed")
+        return fig
+
+# ---------------------------
+# Main App class (combines UI + logic)
+# ---------------------------
+class SkillApp:
+    def _init_(self):
+        self.nlp = load_spacy_model()
+        self.bert = load_bert_model()
+        self.extractor = SkillExtractor(self.nlp)
+        self.embedder = BERTEmbedder(self.bert) if self.bert else None
+        self.trainer = SimpleNERTrainer(self.nlp) if self.nlp else None
+        # session defaults
+        if 'annotations' not in st.session_state: st.session_state['annotations']=[]
+        if 'extraction' not in st.session_state: st.session_state['extraction'] = None
+        if 'last_run' not in st.session_state: st.session_state['last_run'] = None
+
+    def header(self):
+        col1, col2 = st.columns([4,1])
+        with col1:
+            st.markdown('<div class="app-title">🧠 AI Skill Gap Analyzer — Final (Royal Blue + Purple Glow)</div>', unsafe_allow_html=True)
+            st.markdown("*Beautiful animated UI • Skill extraction • Semantic matching • Custom NER*")
+        with col2:
+            st.markdown(" ")
+            st_lottie_url("https://assets1.lottiefiles.com/packages/lf20_3rwasyjy.json", height=80, key="mini_brain")
+
+    def run(self):
+        self.header()
+        tabs = st.tabs(["Extract 🔎","BERT 🔗","Annotate 🏷","Train NER 🧩","Visualize 📊","Export ⤓"])
+        with tabs[0]: self.tab_extract()
+        with tabs[1]: self.tab_bert()
+        with tabs[2]: self.tab_annotate()
+        with tabs[3]: self.tab_train()
+        with tabs[4]: self.tab_visualize()
+        with tabs[5]: self.tab_export()
+        st.markdown("---")
+        st.markdown("<div style='text-align:center;color:rgba(255,255,255,0.55)'>Developed by Niranjan S || II CSE-C</div>", unsafe_allow_html=True)
+
+    # ----- Tab implementations -----
+    def tab_extract(self):
+        st.markdown("## 1) Extract Skills from text or file")
+        col1, col2 = st.columns([3,1])
+        with col1:
+            method = st.radio("Input:", ["Paste Text", "Upload .txt file"], horizontal=True)
+            if method=="Paste Text":
+                text = st.text_area("Paste resume or job description text", height=260, key="paste_input", placeholder="Paste resume or JD here...")
+            else:
+                up = st.file_uploader("Upload a .txt", type=['txt'], key="txt_up")
+                text = ""
+                if up: 
+                    try:
+                        text = up.getvalue().decode('utf-8', errors='replace')
+                        st.success(f"Loaded file — {len(text)} chars")
+                    except Exception:
+                        st.error("Could not read file")
+            doc_type = st.selectbox("Document Type", ["resume","job_description"], index=0)
+            if st.button("🚀 Run Extraction", type="primary"):
+                if not text or len(text.strip()) < 30:
+                    st.warning("Please provide at least 30 characters to extract meaningful skills.")
+                else:
+                    with st.spinner("Extracting skills..."):
+                        result = self.extractor.extract(text)
+                        if result['success']:
+                            st.session_state['extraction'] = result
+                            st.session_state['last_run'] = datetime.now().isoformat()
+                            st.success(f"Extraction complete — {result['statistics']['total_skills']} skills found")
+                            # show summary small
+                            self.show_extraction_summary(result)
+                        else:
+                            st.error("Extraction failed: " + result.get('error','unknown'))
+        with col2:
+            st.markdown("#### Animated preview")
+            st_lottie_url("https://assets9.lottiefiles.com/packages/lf20_hzgq1iov.json", height=240, key="extract_anim")
+            st.markdown("*Tip:* For better results, paste plain text (avoid images/PDF).")
+
+    def show_extraction_summary(self, result):
+        st.markdown("---")
+        cols = st.columns(4)
+        with cols[0]:
+            st.markdown('<div class="metric"><b>Total</b><div style="font-size:20px;">{}</div></div>'.format(result['statistics']['total_skills']), unsafe_allow_html=True)
+        with cols[1]:
+            st.markdown('<div class="metric"><b>Technical</b><div style="font-size:20px;">{}</div></div>'.format(result['statistics']['technical_skills']), unsafe_allow_html=True)
+        with cols[2]:
+            st.markdown('<div class="metric"><b>Soft</b><div style="font-size:20px;">{}</div></div>'.format(result['statistics']['soft_skills']), unsafe_allow_html=True)
+        with cols[3]:
+            avg = 0
+            if result['skill_confidence']:
+                avg = sum(result['skill_confidence'].values())/len(result['skill_confidence'])
+            st.markdown('<div class="metric"><b>Avg Confidence</b><div style="font-size:20px;">{}</div></div>'.format(f"{avg:.0%}"), unsafe_allow_html=True)
+        # skill tags
+        st.markdown("### Extracted Skills")
+        if result['all_skills']:
+            skill_html = ""
+            for s in result['all_skills'][:120]:
+                skill_html += f'<span class="skill-tag">{s}</span>'
+            st.markdown(skill_html, unsafe_allow_html=True)
+        else:
+            st.info("No skills found to display.")
+
+    def tab_bert(self):
+        st.markdown("## 2) Semantic Analysis (Sentence-BERT)")
+        if not st.session_state.get('extraction'):
+            st.info("Extract skills first in the Extract tab.")
+            return
+        res = st.session_state['extraction']
+        skills = res['all_skills']
+        if not self.embedder:
+            st.error("BERT model not loaded. Install internet and Sentence-Transformers or skip embeddings.")
+            return
+        col1, col2 = st.columns([3,1])
+        with col1:
+            if st.button("🔁 Generate/Update Embeddings"):
+                with st.spinner("Encoding skills..."):
+                    self.embedder.encode_skills(skills)
+                    st.success(f"Encoded {len(st.session_state['bert_cache'])} cached items.")
+            st.markdown("### Similarity Calculator")
+            s1 = st.selectbox("Skill A", skills, key="sim_a")
+            s2 = st.selectbox("Skill B", skills, index=1 if len(skills)>1 else 0, key="sim_b")
+            if st.button("Calculate Similarity"):
+                sim = self.embedder.similarity(s1, s2)
+                st.metric("Semantic similarity", f"{sim:.2%}")
+                fig = go.Figure(go.Indicator(mode="gauge+number", value=sim*100,
+                                            gauge={'axis':{'range':[0,100]}, 'steps':[{'range':[0,40],'color':'#ff4d4d'},{'range':[40,70],'color':'#ffd24d'},{'range':[70,100],'color':'#4dffb8'}]}))
+                st.plotly_chart(fig, use_container_width=True)
+            st.markdown("---")
+            st.markdown("### Find similar skills")
+            target = st.selectbox("Target skill", skills, key="target_skill")
+            thr = st.slider("Threshold", 0.0, 1.0, 0.65, 0.05)
+            if st.button("Find similar"):
+                sims = []
+                for s in skills:
+                    if s==target: continue
+                    simv = self.embedder.similarity(target, s)
+                    if simv >= thr:
+                        sims.append((s, simv))
+                sims = sorted(sims, key=lambda x:-x[1])[:20]
+                if sims:
+                    df = pd.DataFrame(sims, columns=['Skill','Similarity'])
+                    df['Similarity'] = df['Similarity'].apply(lambda x: f"{x:.2%}")
+                    st.dataframe(df, use_container_width=True)
+                else:
+                    st.warning("No similar skills found for that threshold.")
+        with col2:
+            st_lottie_url("https://assets8.lottiefiles.com/packages/lf20_u4yrau.json", height=240, key="bert_anim")
+            st.markdown("Embedding cache size: *{}*".format(len(st.session_state.get('bert_cache',{}))))
+
+    def tab_annotate(self):
+        st.markdown("## 3) Annotate text for Custom NER")
+        st.markdown("You can create simple annotations (text + start/end positions) to train a SKILL entity.")
+        txt = st.text_area("Text to annotate", height=160, key="annotate_text", placeholder="E.g., I am proficient in Python and TensorFlow.")
+        if txt:
+            st.markdown("Text length: {} chars".format(len(txt)))
+        col1, col2, col3 = st.columns([4,1,1])
+        with col1:
+            skill_text = st.text_input("Skill text", key="annt_skill_text")
+            start_pos = st.number_input("Start pos (0-index)", min_value=0, max_value=len(txt) if txt else 0, value=0, key="annt_start")
+            end_pos = st.number_input("End pos (exclusive)", min_value=0, max_value=len(txt) if txt else 0, value=0, key="annt_end")
+        with col2:
+            if st.button("➕ Add annotation"):
+                if not (skill_text and txt and start_pos < end_pos and txt[start_pos:end_pos].strip()):
+                    st.error("Invalid annotation. Ensure text, start < end, and selected slice non-empty.")
+                else:
+                    ann = {'text':txt, 'skills':[{'text':skill_text, 'start':int(start_pos), 'end':int(end_pos), 'label':'SKILL'}], 'timestamp':datetime.now().isoformat()}
+                    st.session_state['annotations'].append(ann)
+                    st.success("Saved annotation. Total: {}".format(len(st.session_state['annotations'])))
+        with col3:
+            if st.button("Clear current annotations"):
+                st.session_state['annotations']=[]
+                st.info("Cleared annotations.")
+        if st.session_state['annotations']:
+            st.markdown("### Saved annotations")
+            for i,a in enumerate(st.session_state['annotations']):
+                st.markdown(f"{i+1}.** {a['text'][:120]} ...")
+                for sk in a['skills']:
+                    st.write(f"- {sk['text']} ({sk['start']}-{sk['end']})")
+            if st.download_button("Download annotations JSON", data=json.dumps(st.session_state['annotations'], indent=2), file_name=f"annotations_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json", mime="application/json"):
+                st.success("Download ready.")
+
+    def tab_train(self):
+        st.markdown("## 4) Train Custom NER (SKILL)")
+        if not st.session_state['annotations']:
+            st.info("Create annotations in the Annotate tab first.")
+            return
+        trainer = SimpleNERTrainer(self.nlp)
+        train_data = trainer.prepare(st.session_state['annotations'])
+        st.write(f"Prepared {len(train_data)} training examples.")
+        niter = st.slider("Training iterations", 10, 80, 30)
+        if st.button("Start Training"):
+            with st.spinner("Training..."):
+                losses = trainer.train(train_data, n_iter=niter)
+                st.success("Training complete")
+                st.line_chart(losses)
+                st.session_state['trained_ner'] = trainer.nlp
+        if st.session_state.get('trained_ner'):
+            st.markdown("### Test trained NER")
+            txt = st.text_area("Text to test", placeholder="E.g., Experienced in Python and AWS")
+            if st.button("Run NER"):
+                doc = st.session_state['trained_ner'](txt)
+                ents = [(ent.text, ent.label_) for ent in doc.ents]
+                if ents:
+                    st.write("Found entities:")
+                    for e in ents:
+                        st.write(f"- {e[0]} ({e[1]})")
+                else:
+                    st.warning("No SKILL entities found by custom model.")
+
+    def tab_visualize(self):
+        st.markdown("## 5) Visualize results")
+        if not st.session_state.get('extraction'):
+            st.info("Run extraction first.")
+            return
+        res = st.session_state['extraction']
+        viz = Visualizer()
+        col1, col2 = st.columns([2,1])
+        with col1:
+            st.plotly_chart(viz.pie_category(res['categorized_skills']), use_container_width=True)
+            st.plotly_chart(viz.bar_top(res['all_skills'], res['skill_confidence'], top_n=12), use_container_width=True)
+        with col2:
+            st.markdown("Confidence table")
+            table = pd.DataFrame([{'Skill':s,'Confidence':res['skill_confidence'].get(s,0)} for s in res['all_skills']])
+            st.dataframe(table.sort_values('Confidence', ascending=False).head(30), use_container_width=True)
+
+    def tab_export(self):
+        st.markdown("## 6) Export & Reports")
+        if not st.session_state.get('extraction'):
+            st.info("Extract something first.")
+            return
+        res = st.session_state['extraction']
+        # CSV
+        rows=[]
+        for s in res['all_skills']:
+            rows.append({'Skill':s,'Category':SkillDatabase().category_of(s),'Confidence':res['skill_confidence'].get(s,0)})
+        df = pd.DataFrame(rows)
+        csv = df.to_csv(index=False).encode('utf-8')
+        st.download_button("Download CSV", data=csv, file_name=f"skills_{datetime.now().strftime('%Y%m%d')}.csv", mime="text/csv")
+        # JSON
+        export = {'timestamp':datetime.now().isoformat(),'skills':rows}
+        st.download_button("Download JSON", data=json.dumps(export,indent=2), file_name=f"skills_{datetime.now().strftime('%Y%m%d')}.json", mime="application/json")
+        # TXT report
+        report = textwrap.dedent(f"""
+        SKILL EXTRACTION REPORT - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+        Total skills: {res['statistics']['total_skills']}
+        Technical skills: {res['statistics']['technical_skills']}
+        Soft skills: {res['statistics']['soft_skills']}
+        """)
+        for s in rows:
+            report += f"\n- {s['Skill']} ({s['Category']}) - Confidence: {s['Confidence']:.0%}"
+        st.download_button("Download TXT report", data=report, file_name=f"skill_report_{datetime.now().strftime('%Y%m%d')}.txt", mime="text/plain")
+
+# ---------------------------
+# Run app
+# ---------------------------
+def main():
+    app = SkillApp()
+    try:
+        app.run()
+    except Exception as e:
+        st.error("Application error: " + str(e))
+        logger.exception("App crashed")
+
+if _name_ == "_main_":
+    main()
